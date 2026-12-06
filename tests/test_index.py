@@ -1,5 +1,7 @@
 import os
+import sqlite3
 import tempfile
+import time
 import unittest
 
 from src import index
@@ -53,3 +55,30 @@ class Scope(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Usage(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.executescript(index.SCHEMA)
+        self.conn.execute("ATTACH DATABASE ':memory:' AS tr")
+        self.conn.executescript(index.TRANSCRIPTS_SCHEMA)
+        self.conn.executemany("INSERT INTO chats (id, name, jid) VALUES (?, ?, ?)",
+                              [(1, "Ana", "1@s"), (2, "Beach trip", "2@g")])
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_named_chats_are_counted(self):
+        index.mark_used(self.conn, [1])
+        index.mark_used(self.conn, [1, 2])
+        got = index.usage(self.conn)
+        self.assertAlmostEqual(got[1], 2, places=3)
+        self.assertAlmostEqual(got[2], 1, places=3)
+
+    def test_old_uses_fade(self):
+        old = time.time() - index.USAGE_HALF_LIFE
+        self.conn.execute("INSERT INTO tr.usage VALUES ('1@s', 4, ?)", (old,))
+        self.assertAlmostEqual(index.usage(self.conn)[1], 2, places=3)
+        index.mark_used(self.conn, [1])
+        self.assertAlmostEqual(index.usage(self.conn)[1], 3, places=3)

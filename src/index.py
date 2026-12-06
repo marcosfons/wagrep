@@ -36,7 +36,8 @@ from . import content, wa
 log = logging.getLogger("wagrep.index")
 
 INDEX = os.path.join(wa.CACHE, "index.db")
-# Transcripts cost time or money, so they live outside the rebuildable cache.
+# Transcripts cost time or money and chat usage is the user's own history, so
+# both live outside the rebuildable cache.
 DATA_DIR = os.environ.get("WAGREP_DATA") or os.path.join(
     os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "wagrep")
 TRANSCRIPTS = os.path.join(DATA_DIR, "transcripts.db")
@@ -45,7 +46,12 @@ CREATE TABLE IF NOT EXISTS tr.transcripts(
   id INTEGER PRIMARY KEY,           -- msgs.id of the voice note
   text TEXT, norm TEXT, language TEXT, confidence REAL,
   backend TEXT, model TEXT, took REAL, created REAL);
+CREATE TABLE IF NOT EXISTS tr.usage(
+  jid TEXT PRIMARY KEY,             -- a chat the user named with -c/-x
+  score REAL,                       -- times named, halved every USAGE_HALF_LIFE
+  last REAL);
 """
+USAGE_HALF_LIFE = 30 * 86400
 SCHEMA_VERSION = 4
 # Re-check this many of the newest rows on every sync (edits, reactions and
 # downloads mostly touch recent messages); everything else every FULL_EVERY.
@@ -513,6 +519,32 @@ def read_documents(conn, budget: float | None, progress=False) -> int:
         if progress and done % 100 == 0:
             print(f"  {done}/{len(todo)} documents", file=sys.stderr)
     return len(todo) - done
+
+
+def mark_used(conn, chat_ids):
+    """Count chats the user asks for by name, so the usual ones come first."""
+    if not chat_ids:
+        return
+    now = time.time()
+    try:
+        with conn:
+            for jid, score, last in conn.execute(
+                    f"SELECT c.jid, u.score, u.last FROM chats c "
+                    f"LEFT JOIN tr.usage u ON u.jid = c.jid WHERE c.jid IS NOT NULL "
+                    f"AND c.id IN ({','.join(str(int(i)) for i in chat_ids)})").fetchall():
+                score = 1 + (score * 0.5 ** ((now - last) / USAGE_HALF_LIFE) if score else 0)
+                conn.execute("INSERT OR REPLACE INTO tr.usage VALUES (?, ?, ?)",
+                             (jid, score, now))
+    except sqlite3.OperationalError as exc:  # locked or read-only: the search still runs
+        log.warning("could not record chat usage: %s", exc)
+
+
+def usage(conn) -> dict:
+    """chat id -> times named, recent ones weighing more."""
+    now = time.time()
+    return {cid: score * 0.5 ** ((now - last) / USAGE_HALF_LIFE)
+            for cid, score, last in conn.execute(
+                "SELECT c.id, u.score, u.last FROM tr.usage u JOIN chats c ON c.jid = u.jid")}
 
 
 def save_transcript(conn, msg_id: int, result: dict, backend: str, took: float):

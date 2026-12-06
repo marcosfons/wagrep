@@ -36,7 +36,7 @@ edit or delete anything.
 
 commands (default: search):
   wagrep [terms] [filters]     search; terms are ANDed, accent/case-insensitive
-  wagrep chats [name...]       find chats by name (typo-tolerant)
+  wagrep chats [name...]       find chats by name; the ones you ask for most first
   wagrep ctx ID [N]            N messages before/after message #ID
   wagrep show ID               every detail of one message
   wagrep open ID|path [-R]     open the attachment (or reveal it in Finder)
@@ -174,14 +174,14 @@ def search_parser(common, filters) -> argparse.ArgumentParser:
         prog="wagrep", description=DESCRIPTION, epilog=EPILOG,
         parents=[filters, common], formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("results")
-    g.add_argument("-n", "--limit", type=int, default=50, metavar="N",
-                   help="max messages (default 50, 0 = all)")
+    g.add_argument("-n", "--limit", type=int, default=1000, metavar="N",
+                   help="max messages (default 1000, 0 = all)")
     g.add_argument("--oldest", action="store_true",
                    help="take the oldest matches instead of the newest")
     g.add_argument("-k", "--ctx", type=int, default=0, metavar="N",
                    help="also show N messages around each hit (in its chat)")
     g.add_argument("-A", "--all", action="store_true",
-                   help="full text (default cuts messages at 300 chars)")
+                   help="full text (searches with terms cut messages at 300 chars)")
     g.add_argument("-C", "--count", action="store_true", help="print the count only")
     g.add_argument("-l", "--chats", action="store_true",
                    help="chats with matches, with counts")
@@ -219,12 +219,30 @@ def build_query(conn, args) -> search.Query:
             raise search.QueryError(
                 f"{flag}: no chat matches {', '.join(map(repr, patterns))}\n"
                 "  List chats with: wagrep chats <part of the name>")
+        id_list = ",".join(str(c[0]) for c in chats)
+        scopes = {cid: (scope, since, archived) for cid, scope, since, archived in conn.execute(
+            f"SELECT id, scope, since, archived FROM chats WHERE id IN ({id_list})")}
+        filled = {r[0] for r in conn.execute(
+            f"SELECT id FROM chats c WHERE id IN ({id_list}) "
+            "AND EXISTS (SELECT 1 FROM msgs WHERE chat_id = c.id)")}
+        # A namesake with nothing indexed (an empty group) is noise; an
+        # out-of-scope chat stays so the hint below can name it.
+        if filled:
+            chats = [c for c in chats if c[0] in filled or scopes[c[0]][1] == float("inf")]
+        usual = index.usage(conn)
+        chats.sort(key=lambda c: -usual.get(c[0], 0))
+        named = [c for c in chats if c[0] in filled]
         if fuzzy:
             note(f"no chat named {', '.join(map(repr, patterns))}; using "
                  + ", ".join(c[1] for c in chats[:5]))
-        scopes = {cid: (scope, since, archived) for cid, scope, since, archived in conn.execute(
-            f"SELECT id, scope, since, archived FROM chats WHERE id IN "
-            f"({','.join(str(c[0]) for c in chats)})")}
+        elif len(named) > len(patterns):
+            listed = ", ".join(c[1] + (" (usual)" if usual.get(c[0], 0) >= 2 else "")
+                               for c in named[:5])
+            more = f" +{len(named) - 5} more" if len(named) > 5 else ""
+            note(f"{flag} {', '.join(map(repr, patterns))} matched {len(named)} chats: "
+                 f"{listed}{more}; name one to narrow")
+        if len(named) <= len(patterns):
+            index.mark_used(conn, [c[0] for c in named])
         hidden = [c for c in chats if scopes[c[0]][1] == float("inf")]
         if hidden:
             names = ", ".join(c[1] for c in hidden[:5])
@@ -237,7 +255,8 @@ def build_query(conn, args) -> search.Query:
         windowed = [(c[1], scopes[c[0]]) for c in chats
                     if scopes[c[0]][1] not in (None, float("inf"))]
         if windowed:
-            name, (label, since, _) = windowed[0]
+            name, (label, since, _) = max(windowed, key=lambda w: w[1][1])
+            q.window_start = since
             q.scope_hint = (f"{name}: only messages since {render.local(since):%Y-%m-%d} "
                             f"are indexed ({label}); more: wagrep chats --keep "
                             f"{shlex.quote(name)} [--span 1y]")
@@ -296,9 +315,10 @@ def cmd_search(args) -> int:
             alternatives = "; ".join(f"{t} -> {' '.join(w)}"
                                      for t, w in q.expansions.items() if len(w) > 1)
             note(f"no exact match; typo-tolerant: {alternatives}")
-    reaches_back = (q.since is not None and q.window_start is not None
-                    and q.since < q.window_start)
-    if q.scope_hint and (not rows or (len(rows) == total and (q.chat_ids or reaches_back))):
+    # Only when the asked period starts before the indexed window and the
+    # results run into its edge; an unbounded search with hits stays quiet.
+    if q.scope_hint and q.before_window() and (
+            not rows or (len(rows) == total and (q.since is not None or q.chat_ids))):
         note(q.scope_hint)
     if not rows and q.chat_ids is None:
         hidden = conn.execute("SELECT COUNT(*) FROM chats WHERE hidden = 1").fetchone()[0]
@@ -312,7 +332,8 @@ def cmd_search(args) -> int:
         return 0
 
     style = render.Style(sys.stdout.isatty())
-    renderer = render.Renderer(conn, style, full=args.all or bool(args.export),
+    # No terms means reading a chat or a period: show whole messages.
+    renderer = render.Renderer(conn, style, full=args.all or bool(args.export) or not q.terms,
                                paths=args.paths,
                                terms=() if q.regex else q.terms)
     if args.extract:
@@ -387,8 +408,16 @@ def list_matching_chats(conn, q, args) -> int:
         f"JOIN chats c ON c.id = m.chat_id WHERE {sql_where} "
         f"GROUP BY m.chat_id ORDER BY MAX(m.ts) DESC "
         f"{f'LIMIT {int(args.limit)}' if args.limit else ''}", params).fetchall()
-    print_chat_rows([(name, kind, n, last) for name, kind, n, last in rows],
+    budget, used, keep = budget_of(args), 0, 0
+    for row in rows:
+        used += 32 + len(row[0] or "")
+        if budget and used > budget:
+            break
+        keep += 1
+    print_chat_rows([(name, kind, n, last) for name, kind, n, last in rows[:keep]],
                     "matches")
+    if keep < len(rows):
+        note(f"{len(rows) - keep} more chats not shown; narrow or pass --budget 0")
     if q.terms:
         named, fuzzy = search.find_chats(conn, q.terms)
         if named and not fuzzy:
@@ -397,17 +426,20 @@ def list_matching_chats(conn, q, args) -> int:
     return 0
 
 
-def print_chat_rows(rows, label, scopes=None):
-    """rows: (name, kind, count, last ts); scopes: scope label per row."""
+def print_chat_rows(rows, label, scopes=None, asked=None):
+    """rows: (name, kind, count, last ts); scopes: scope label per row;
+    asked: how often each was named with -c/-x lately."""
     if not rows:
         note("no chats")
         return
     scope_head = f"{'scope':<6} " if scopes else ""
-    print(f"{'last':<10}  {'kind':<7} {label:>8}  {scope_head}name")
+    asked_head = f"{'asked':>5}  " if asked else ""
+    print(f"{'last':<10}  {'kind':<7} {label:>8}  {asked_head}{scope_head}name")
     for i, (name, kind, n, last) in enumerate(rows):
         day = render.local(last).strftime("%Y-%m-%d") if last else "-"
         scope = f"{scopes[i]:<6} " if scopes else ""
-        print(f"{day:<10}  {kind:<7} {n:>8,}  {scope}{name}")
+        times = (f"{asked[i]:>5.0f}  " if asked[i] >= 0.5 else f"{'-':>5}  ") if asked else ""
+        print(f"{day:<10}  {kind:<7} {n:>8,}  {times}{scope}{name}")
 
 
 def extract(msgs, dest) -> int:
@@ -449,11 +481,15 @@ def cmd_chats(args) -> int:
     else:
         chats = conn.execute("SELECT id, name, jid, kind, norm FROM chats").fetchall()
     scope = dict(conn.execute("SELECT id, scope FROM chats"))
-    rows = sorted(((c[1], c[3], *counts.get(c[0], (0, None)), scope.get(c[0]) or "all")
-                   for c in chats), key=lambda r: r[3] or 0, reverse=True)
+    usual = index.usage(conn)
+    # The chats the user keeps asking for come first, then by last message.
+    rows = sorted(((c[1], c[3], *counts.get(c[0], (0, None)), scope.get(c[0]) or "all",
+                    usual.get(c[0], 0)) for c in chats),
+                  key=lambda r: (r[5] if r[5] >= 0.5 else 0, r[3] or 0), reverse=True)
     if args.limit:
         rows = rows[:args.limit]
-    print_chat_rows([r[:4] for r in rows], "indexed", [r[4] for r in rows])
+    print_chat_rows([r[:4] for r in rows], "indexed", [r[4] for r in rows],
+                    [r[5] for r in rows])
     return 0
 
 
@@ -813,6 +849,12 @@ BUDGET
   Inside Claude Code (CLAUDECODE/AI_AGENT set) output is capped at 10000 chars:
   the newest matches that fit are shown and stderr summarizes the rest by
   chat/sender/type/day with the exact -u to page back. --budget N / 0 overrides.
+
+CHATS
+  -c/-x take part of a name (case, accents and punctuation ignored), so no
+  lookup is needed first; stderr says when a name matched several chats.
+  Without terms, -c reads the chat: whole messages, newest that fit.
+  wagrep chats lists the chats the user asks for most first ("asked").
 
 SEARCH
   Terms: substring, ANDed, accent/case-insensitive ("marcio" = "Márcio").

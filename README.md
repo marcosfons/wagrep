@@ -137,14 +137,19 @@ you use: Whisper copies its spelling and style.
 
 ## Teach your agent
 
-Add this to your `CLAUDE.md` (or `AGENTS.md`). It costs a few dozen tokens:
+Add this to your `CLAUDE.md` (or `AGENTS.md`). It covers what agents ask for
+most, so they rarely need `--help`:
 
 ```markdown
 - **`wagrep`**: my WhatsApp history, read-only. Use it when context may live in
-  chats (people, decisions, codes, files sent). `wagrep chats NAME`, then
-  `wagrep TERMS -c CHAT -s 7d`; `#ID`s feed `ctx`/`show`/`open`/`path`.
-  Follow the stderr hints to narrow. Voice notes: `wagrep transcribe ID...`
-  only when one matters (slow, may cost money). Details: `wagrep guide`.
+  chats (people, decisions, codes, files sent).
+  - Read a chat: `wagrep -c NAME -s 2d` (NAME is any part of the name; whole
+    messages, newest that fit). Last few: `-n 5`. One sender: `-f NAME`.
+  - Search: `wagrep TERMS -c NAME -s 30d`; hits are cut at 300 chars (`-A` full,
+    `-k 5` context). `#ID`s feed `show`/`ctx`/`path`/`open`.
+  - Voice notes: `wagrep transcribe ID...` only when one matters (slow, may cost
+    money). `wagrep chats` lists the chats I ask about most first.
+  - Follow the stderr hints to narrow. Details: `wagrep guide`.
 ```
 
 ## How it works

@@ -93,7 +93,12 @@ class Query:
     starred: bool = False
     expansions: dict = field(default_factory=dict)  # fuzzy term -> words
     scope_hint: str | None = None   # shown when results may reach unindexed history
-    window_start: float | None = None  # where the default index window begins
+    window_start: float | None = None  # where the indexed window of these chats begins
+
+    def before_window(self) -> bool:
+        """Whether the asked period starts before the indexed window."""
+        return self.window_start is not None and (
+            self.since is None or self.since < self.window_start)
 
     @property
     def has_text(self):

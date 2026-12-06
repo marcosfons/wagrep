@@ -77,6 +77,9 @@ Windows, Web) produces the same message dicts and leaves the rest untouched.
   (attached as `tr`), never in the rebuildable index. The main program stays
   standard-library only; faster-whisper lives in its own virtualenv and is
   driven through `transcribe.py --worker`.
+- **Usage is user data too.** `tr.usage` counts the chats named with `-c`/`-x`
+  (only when a name resolves to that chat alone), halved every 30 days, so
+  `wagrep chats` lists the usual ones first and an ambiguous `-c` names them.
 - **Scope is a user preference.** `[scope]` (default, archived, muted) and
   `[chats]` (JID = all | skip | hide | span) in `~/.config/wagrep/config.ini` decide
   which messages enter the index (`index.chat_scopes`, applied in `sync` on

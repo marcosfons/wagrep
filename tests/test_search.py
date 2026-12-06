@@ -109,3 +109,14 @@ class Fold(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Window(unittest.TestCase):
+    def test_hint_only_when_the_period_starts_before_the_window(self):
+        q = search.Query(window_start=1000.0)
+        self.assertTrue(q.before_window())            # no -s: everything asked
+        q.since = 500.0
+        self.assertTrue(q.before_window())
+        q.since = 2000.0
+        self.assertFalse(q.before_window())           # -s 5d inside a 60d window
+        self.assertFalse(search.Query(since=1.0).before_window())  # nothing windowed
