@@ -4,7 +4,7 @@ import sqlite3
 import unittest
 import zlib
 
-from src import index, search
+from src import index, render, search
 
 ROWS = [  # id, ts, chat, sender, kind, text, filename, extra
     (1, 1000, 1, "Ana", "text", "Vamos no churrasco sábado?", None, None),
@@ -87,6 +87,26 @@ class Query(unittest.TestCase):
         s = search.summary(self.conn, search.Query(chat_ids=[1]))
         self.assertEqual(s["total"], 2)
         self.assertEqual([r["id"] for r in search.around(self.conn, 2, 5, 5)], [1, 2])
+
+    def test_counts_per_group_and_per_term(self):
+        self.conn.executemany("INSERT INTO chats (id, name) VALUES (?, ?)",
+                              [(1, "Ana"), (2, "Beach trip")])
+        self.assertEqual(search.count_by(self.conn, search.Query(), "chat"),
+                         [("Ana", 2), ("Beach trip", 2)])
+        self.assertEqual(search.count_by(self.conn, search.Query(terms=["la3021"]), "type"),
+                         [("document", 1), ("text", 1)])
+        self.assertEqual(len(search.count_by(self.conn, search.Query(), "weekday")), 1)
+        self.assertEqual(search.term_counts(self.conn, search.Query(terms=["voo", "praia", "zzz"])),
+                         [("voo", 1), ("praia", 1), ("zzz", 0)])
+
+    def test_document_excerpt_without_a_hit(self):
+        row = index.row_dict(self.conn.execute("SELECT * FROM msgs WHERE id = 3").fetchone())
+        plain = render.Renderer(self.conn, render.Style(False))
+        self.assertIsNone(plain.snippet(row))
+        long = render.Renderer(self.conn, render.Style(False), excerpts={3})
+        self.assertEqual(long.snippet(row), "in file (23 chars): Flight LA-3021 seat 14C")
+        hit = render.Renderer(self.conn, render.Style(False), terms=["seat"])
+        self.assertEqual(hit.snippet(row), "in file: ...Flight LA-3021 seat 14C...")
 
 
 class QueryOnOldSqlite(Query):

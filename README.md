@@ -45,6 +45,13 @@ $ wagrep "LA 3021" -s 30d
   at ~10k characters. Instead of a million lines you get the newest matches
   that fit, plus a summary of the rest by chat, sender, type and day, with the
   exact flag to page back.
+- **Answers in one call.** Every extra tool call makes an agent re-read its
+  whole conversation, so wagrep does the follow-up step itself: a search with
+  few hits comes whole with the messages around it; documents come with their
+  text and path; no message with every term shows each term's count and the
+  messages with any; nothing in the named chat shows where the hits are;
+  `--by day|sender|chat|...` counts; `--transcribe` reads voice notes inline;
+  and when everything fits, a totals line does the counting.
 - **Forgiving search.** Accent- and case-insensitive (`marcio` finds
   `Márcio`). Codes like `LA3021` match with or without separators. A search
   with no hits retries tolerating typos (`churasco` finds `churrasco`) and
@@ -94,6 +101,8 @@ since WhatsApp's data lives in a protected container. Optional extras:
 | `wagrep ctx 381131` | the conversation around a message |
 | `wagrep open 381131` | open its attachment (`-R` reveals it in Finder) |
 | `wagrep stats -c beach -s 2026-10` | who talked, when, about how much |
+| `wagrep pix -c Ana -s 90d --by month` | how many matches per month |
+| `wagrep -T audio -c Bruno -d today --transcribe` | today's voice notes, as text |
 | `wagrep pick` | browse everything interactively with fzf |
 
 `wagrep -h` lists every flag; `wagrep guide` is the reference written for agents.
@@ -129,7 +138,14 @@ wagrep transcribe --setup local --language pt
         # faster-whisper on this Mac: ~2 GB download, needs Python 3.10-3.13 and ffmpeg
 ```
 
-Then `wagrep transcribe 381110 381131`. Transcripts are kept in
+A self-hosted faster-whisper server
+or any other OpenAI-compatible endpoint works with `--setup api --url
+http://host:port/v1`. Switching backends keeps the other one's settings, so
+`--setup api --url URL` without `--key` reuses the saved key.
+
+Then `wagrep transcribe 381110 381131`, or add `--transcribe` to a search to
+transcribe the voice notes among its hits (newest 10, at most 10 minutes of
+audio) and print them with their text. Transcripts are kept in
 `~/.local/share/wagrep`, show up inline as `(transcript) ...`, and are
 searchable like any message. Add a `prompt = ...` line under `[whisper]` in
 `~/.config/wagrep/config.ini` with a sentence in your language and the names
@@ -142,14 +158,19 @@ most, so they rarely need `--help`:
 
 ```markdown
 - **`wagrep`**: my WhatsApp history, read-only. Use it when context may live in
-  chats (people, decisions, codes, files sent).
+  chats (people, decisions, codes, files sent). Each call answers as much as
+  it can: read its output and stderr before calling again.
   - Read a chat: `wagrep -c NAME -s 2d` (NAME is any part of the name; whole
     messages, newest that fit). Last few: `-n 5`. One sender: `-f NAME`.
-  - Search: `wagrep TERMS -c NAME -s 30d`; hits are cut at 300 chars (`-A` full,
-    `-k 5` context). `#ID`s feed `show`/`ctx`/`path`/`open`.
-  - Voice notes: `wagrep transcribe ID...` only when one matters (slow, may cost
-    money). `wagrep chats` lists the chats I ask about most first.
-  - Follow the stderr hints to narrow. Details: `wagrep guide`.
+  - Search: `wagrep TERMS -c NAME -s 30d`; alternatives in one call: `-o a b c`.
+    Few hits come whole with context, documents with their text and path
+    (Read the path directly). `#ID`s feed `show`/`ctx`/`open`.
+  - Counts: `--by day|sender|chat|type|month`, not `sql`. Sums or fields from
+    text: pipe `--json` into python in the same command.
+  - Voice notes: add `--transcribe` to the search (or `wagrep transcribe ID...`),
+    only when they matter (slow, may cost money).
+  - Several questions: chain wagrep commands in one shell call. Don't pipe it
+    into `head`: output is already capped. Details: `wagrep guide`.
 ```
 
 ## How it works

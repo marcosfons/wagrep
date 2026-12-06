@@ -18,6 +18,7 @@ from . import wa
 from .index import doc_text, fold, row_dict
 
 SNIPPET = 110
+EXCERPT = 1200  # document text printed when few documents are shown
 
 
 class Style:
@@ -70,11 +71,15 @@ def local(ts: float) -> dt.datetime:
 
 
 class Renderer:
-    def __init__(self, conn, style: Style, full=False, paths=False, terms=()):
+    def __init__(self, conn, style: Style, full=False, paths=False, terms=(),
+                 excerpts=()):
+        """paths: True for every attachment, or the message ids to print the
+        path of; excerpts: ids of documents whose text is printed at length."""
         self.conn = conn
         self.style = style
         self.full = full
         self.paths = paths
+        self.excerpts = excerpts
         self.terms = [fold(t) for t in terms]
         self.chats = {cid: (name, kind) for cid, name, kind in
                       conn.execute("SELECT id, name, kind FROM chats")}
@@ -137,8 +142,10 @@ class Renderer:
         return " ".join(p for p in parts if p)
 
     def snippet(self, msg) -> str | None:
-        """Where a search term hit inside a document's text, not its message."""
-        if not self.terms or msg["kind"] != "document":
+        """Where a search term hit inside a document's text, not its message;
+        for an excerpt document, a long piece of its text even without a hit."""
+        long = msg["id"] in self.excerpts
+        if msg["kind"] != "document" or not (self.terms or long):
             return None
         doc = self.doc(msg["id"])
         if not doc or not doc[2]:
@@ -146,15 +153,24 @@ class Renderer:
         body = fold(" ".join(filter(None, (msg.get("text"), msg.get("filename")))))
         text = doc_text(doc[2])
         folded = fold(text)
+        size = EXCERPT if long else SNIPPET
+        start = None
         for term in self.terms:
             if term in body:
                 continue
             pos = folded.find(term)
             if pos >= 0:
-                start = max(0, pos - SNIPPET // 2)
-                piece = " ".join(text[start:start + SNIPPET].split())
-                return f"in file: ...{piece}..."
-        return None
+                start = max(0, pos - size // (6 if long else 2))
+                break
+        if start is None:
+            if not long:
+                return None
+            start = 0
+        piece = " ".join(text[start:start + size].split())
+        if long:
+            return (f"in file ({len(text):,} chars): {'...' if start else ''}{piece}"
+                    + ("..." if start + size < len(text) else ""))
+        return f"in file: ...{piece}..."
 
     # --- message ---------------------------------------------------------
 
@@ -191,7 +207,7 @@ class Renderer:
         snippet = self.snippet(msg)
         if snippet:
             out.append("  " + st.yellow(snippet))
-        if self.paths and msg.get("media_path"):
+        if msg.get("media_path") and (self.paths is True or msg["id"] in (self.paths or ())):
             out.append("  " + st.dim(abspath(msg)))
         if msg.get("reactions"):
             counts = {}
@@ -322,7 +338,7 @@ def fit_oldest(blocks, budget: int) -> int:
     return len(blocks)
 
 
-def _days(days) -> str:
+def days_text(days) -> str:
     if len(days) <= 40:
         year = None
         parts = []
@@ -351,5 +367,5 @@ def summary_text(s: dict, top: int = 12) -> str:
         row("chats:", s["chats"]),
         row("senders:", s["senders"]),
         row("types:", s["kinds"]),
-        f"{'days:':<8} {_days(s['days'])}",
+        f"{'days:':<8} {days_text(s['days'])}",
     ])

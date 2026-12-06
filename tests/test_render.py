@@ -32,11 +32,11 @@ class Budget(unittest.TestCase):
 class Summary(unittest.TestCase):
     def test_days_collapse_to_months_when_many(self):
         days = [(f"2026-{m:02d}-{d:02d}", 1) for m in (1, 2) for d in range(1, 29)]
-        text = render._days(days)
+        text = render.days_text(days)
         self.assertTrue(text.startswith("2026-01 28, 2026-02 28"))
 
     def test_days_drop_repeated_year(self):
-        self.assertEqual(render._days([("2026-10-01", 3), ("2026-10-02", 4)]),
+        self.assertEqual(render.days_text([("2026-10-01", 3), ("2026-10-02", 4)]),
                          "2026-10-01 3, 10-02 4")
 
 

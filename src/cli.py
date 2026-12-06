@@ -21,8 +21,16 @@ from . import index, render, search, transcribe, wa
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LAUNCHER = os.path.join(ROOT, "wagrep")
 LOG_FILE = os.path.join(ROOT, "logs", "wagrep.log")
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 AGENT_BUDGET = 10000
+# A search with this few hits shows them whole, with this many messages
+# around each: what an agent would otherwise fetch with ctx/show next.
+FEW_HITS, FEW_CONTEXT = 5, 2
+AUTO_PATHS = 8         # agents get attachment paths when the newest hits hold at most this many
+AUTO_EXCERPTS = 3      # ... and the text of at most this many documents
+SHOW_ELSEWHERE = 10    # nothing in the -c chat: show the other chats' hits up to this many
+AUTO_TRANSCRIBE = 10   # --transcribe: at most this many voice notes per search
+AUTO_TRANSCRIBE_AUDIO = 600  # ... and seconds of audio
 log = logging.getLogger("wagrep")
 
 KIND_ALIASES = {"doc": "document", "docs": "document", "pdf": "document",
@@ -58,6 +66,8 @@ examples:
   wagrep --files budget                documents named or containing "budget"
   wagrep -T audio -c Bruno -n 5        last voice notes, with durations
   wagrep ctx 381131                    the conversation around a hit
+  wagrep pix -c Ana -s 30d --by day    how many matches per day, nothing else
+  wagrep -T audio -c Ana -d today --transcribe   today's voice notes, as text
   wagrep open 381131                   open the attachment of "#381131"
 
 Agents: output is capped (~10k chars) inside Claude Code and the rest is
@@ -187,6 +197,12 @@ def search_parser(common, filters) -> argparse.ArgumentParser:
                    help="chats with matches, with counts")
     g.add_argument("--summary", action="store_true",
                    help="counts by chat/sender/type/day instead of messages")
+    g.add_argument("--by", choices=sorted(search.GROUPS), metavar="FIELD",
+                   help="match counts per FIELD, every group: "
+                        + ", ".join(sorted(search.GROUPS)))
+    g.add_argument("--transcribe", action="store_true",
+                   help=f"transcribe the voice notes among the hits first (newest "
+                        f"{AUTO_TRANSCRIBE}, {AUTO_TRANSCRIBE_AUDIO // 60} min of audio at most)")
     g.add_argument("--paths", action="store_true",
                    help="print each attachment's absolute path")
     g.add_argument("--json", action="store_true",
@@ -300,6 +316,8 @@ def cmd_search(args) -> int:
         return 0
     if args.chats:
         return list_matching_chats(conn, q, args)
+    if args.by:
+        return print_groups(conn, q, args.by, budget_of(args))
     if args.summary:
         print(render.summary_text(search.summary(conn, q)))
         return 0
@@ -315,6 +333,8 @@ def cmd_search(args) -> int:
             alternatives = "; ".join(f"{t} -> {' '.join(w)}"
                                      for t, w in q.expansions.items() if len(w) > 1)
             note(f"no exact match; typo-tolerant: {alternatives}")
+    if not rows and len(q.terms) > 1 and not q.any_term:
+        rows, total = any_term_fallback(conn, q, limit, args.oldest)
     # Only when the asked period starts before the indexed window and the
     # results run into its edge; an unbounded search with hits stays quiet.
     if q.scope_hint and q.before_window() and (
@@ -324,24 +344,32 @@ def cmd_search(args) -> int:
         hidden = conn.execute("SELECT COUNT(*) FROM chats WHERE hidden = 1").fetchone()[0]
         if hidden:
             note(f"{hidden} hidden chats (muted) were not searched; name one with -c")
+    if not rows and q.chat_ids:
+        q, rows, total = elsewhere(conn, q, limit, args.oldest)
     if not rows:
-        note("no matches" + (" (in " + ", ".join(
-            r[0] for r in conn.execute(
-                f"SELECT name FROM chats WHERE id IN ({','.join(map(str, q.chat_ids))}) "
-                "LIMIT 5")) + ")" if q.chat_ids else ""))
+        if not q.chat_ids:  # elsewhere() already said it for named chats
+            note("no matches")
         return 0
 
+    agent = agent_mode()
+    text_out = not (args.json or args.csv or args.extract)
+    few = text_out and bool(q.terms) and total <= FEW_HITS and not args.export
+    newest = rows[:30] if args.oldest else rows[-30:]
+    if args.transcribe:
+        transcribe_hits(conn, newest)
     style = render.Style(sys.stdout.isatty())
     # No terms means reading a chat or a period: show whole messages.
-    renderer = render.Renderer(conn, style, full=args.all or bool(args.export) or not q.terms,
-                               paths=args.paths,
-                               terms=() if q.regex else q.terms)
+    renderer = render.Renderer(
+        conn, style, full=args.all or bool(args.export) or not q.terms or few,
+        paths=args.paths or (agent and text_out and auto_paths(newest)),
+        terms=() if q.regex else q.terms,
+        excerpts=auto_excerpts(conn, newest) if agent and text_out else ())
     if args.extract:
         return extract([index.row_dict(r) for r in rows], args.extract)
 
     hits, gaps = set(), set()
-    if args.ctx:
-        rows, hits, gaps = with_context(conn, rows, args.ctx)
+    if args.ctx or few:
+        rows, hits, gaps = with_context(conn, rows, args.ctx or FEW_CONTEXT)
     if args.json or args.csv:
         msgs = [index.row_dict(r) for r in rows]
         if args.json and budget:
@@ -356,8 +384,117 @@ def cmd_search(args) -> int:
         renderer.text(msgs[shown], blocks[shown],
                       gaps={g - shown.start for g in gaps})
         msgs = msgs[shown]
-    footer(conn, q, msgs, total, args, hits)
+    if not footer(conn, q, msgs, total, args, hits) and agent and total > 1:
+        note(totals(conn, q))
+    if text_out and not args.transcribe:
+        untranscribed(renderer, msgs, hits)
     return 0
+
+
+def any_term_fallback(conn, q, limit, oldest):
+    """No message has every term: say how often each occurs alone and show
+    the messages with any of them, instead of leaving the agent to guess
+    which term to drop."""
+    counts = search.term_counts(conn, q)
+    each = ", ".join(f"{t} {n:,}" for t, n in counts)
+    if not any(n for _, n in counts):
+        note(f"no message has any of the terms ({each})")
+        return [], 0
+    q.any_term = True
+    rows, total = search.run(conn, q, limit, oldest=oldest)
+    note(f"no message has every term; each alone: {each}. Showing messages "
+         "with any of them (-o)")
+    return rows, total
+
+
+def elsewhere(conn, q, limit, oldest):
+    """Nothing in the named chats: count (and, when few, show) the hits in
+    the other chats, so a wrong or too narrow -c costs no extra search."""
+    names = ", ".join(r[0] for r in conn.execute(
+        f"SELECT name FROM chats WHERE id IN ({','.join(map(str, q.chat_ids))}) LIMIT 5"))
+    other = dataclasses.replace(q, chat_ids=None)
+    by_chat = search.count_by(conn, other, "chat")
+    n = sum(k for _, k in by_chat)
+    if not n:
+        note(f"no matches in {names}, nor in any other chat")
+        return q, [], 0
+    top = ", ".join(f"{c or '?'} {k:,}" for c, k in by_chat[:6])
+    if n > SHOW_ELSEWHERE:
+        note(f"no matches in {names}; {n:,} in other chats: {top}. "
+             "Drop -c or name one of them")
+        return q, [], 0
+    note(f"no matches in {names}; showing the {n} in other chats ({top})")
+    rows, total = search.run(conn, other, limit, oldest=oldest)
+    return other, rows, total
+
+
+def auto_paths(rows) -> set:
+    """Ids of the downloaded attachments among rows, when few enough that
+    printing their paths beats a `wagrep path` call per file."""
+    ids = set()
+    for row in rows:
+        msg = index.row_dict(row)
+        path = render.abspath(msg)
+        # Voice notes have transcribe; stickers are noise.
+        if msg["kind"] not in ("sticker", "audio", "video-note") and path and os.path.exists(path):
+            ids.add(msg["id"])
+    return ids if len(ids) <= AUTO_PATHS else set()
+
+
+def auto_excerpts(conn, rows) -> set:
+    """Ids of the read documents among rows, when few enough to print their
+    text instead of leaving it to a Read of each file."""
+    ids = [r["id"] for r in rows if r["kind"] == "document"]
+    if not ids or len(ids) > AUTO_EXCERPTS:
+        return set()
+    return {i for (i,) in conn.execute(
+        f"SELECT id FROM docs WHERE text IS NOT NULL AND id IN ({','.join(map(str, ids))})")}
+
+
+def totals(conn, q) -> str:
+    """One line with what an agent would otherwise count from the output."""
+    s = search.summary(conn, q)
+    parts = [f"all {s['total']:,} matches shown, "
+             f"{render.local(s['first']):%Y-%m-%d %H:%M} .. {render.local(s['last']):%Y-%m-%d %H:%M}"]
+    for label, key in (("chats", "chats"), ("senders", "senders"), ("types", "kinds")):
+        if len(s[key]) > 1:
+            parts.append(f"{label}: " + ", ".join(f"{k or '?'} {n}" for k, n in s[key][:8]))
+    if len(s["days"]) > 1:
+        parts.append(f"days: {render.days_text(s['days'])}")
+    return "; ".join(parts)
+
+
+def untranscribed(renderer, msgs, hits):
+    """Point at the voice notes that were shown without a transcript."""
+    ids = [m["id"] for m in msgs if m["kind"] in ("audio", "video-note")
+           and (not hits or m["id"] in hits) and not renderer.transcript(m)
+           and (p := render.abspath(m)) and os.path.exists(p)]
+    if ids:
+        note(f"{len(ids)} voice note(s) not transcribed: wagrep transcribe "
+             + " ".join(map(str, ids[-AUTO_TRANSCRIBE:]))
+             + "  (or add --transcribe to the search)")
+
+
+def transcribe_hits(conn, rows):
+    """--transcribe: the voice notes among these hits, newest first, within
+    the caps, so the search prints them with their transcripts."""
+    renderer = render.Renderer(conn, render.Style(False))
+    todo, audio = [], 0
+    for row in reversed(rows):
+        msg = index.row_dict(row)
+        path = render.abspath(msg)
+        if (msg["kind"] not in wa.SPEECH_KINDS or not path or not os.path.exists(path)
+                or renderer.transcript(msg)):
+            continue
+        if len(todo) == AUTO_TRANSCRIBE or audio + (msg.get("duration") or 0) > AUTO_TRANSCRIBE_AUDIO:
+            note(f"--transcribe stops at {len(todo)} voice notes; "
+                 f"more: wagrep transcribe {msg['id']} ...")
+            break
+        todo.append((msg, path))
+        audio += msg.get("duration") or 0
+    if todo:
+        cfg = transcribe.load_config()
+        run_transcription(conn, [transcription_job(conn, m, p, cfg) for m, p in todo], cfg)
 
 
 def with_context(conn, rows, n):
@@ -382,7 +519,7 @@ def footer(conn, q, shown_msgs, total, args, hits):
     """Tell the reader what was left out and how to get at it (stderr)."""
     shown = len([m for m in shown_msgs if not hits or m["id"] in hits])
     if shown >= total:
-        return
+        return False
     if args.oldest:
         last = shown_msgs[-1]["ts"]
         rest = dataclasses.replace(q, since=last + 0.001)
@@ -396,9 +533,32 @@ def footer(conn, q, shown_msgs, total, args, hits):
     lines = [where]
     if summary["total"]:
         lines.append("not shown: " + render.summary_text(summary, top=8).replace("\n", "\n  "))
-    lines.append("narrow with -s/-u/-d, -c, -f or more terms; "
-                 "everything: --budget 0 -n 0")
+    lines.append("narrow with -s/-u/-d, -c, -f or more terms; counts only: --by "
+                 "day|sender|chat|...; everything: --budget 0 -n 0")
     note("\n  ".join(lines))
+    return True
+
+
+def print_groups(conn, q, by, budget) -> int:
+    """--by FIELD: every group with its count, biggest or oldest first."""
+    groups = search.count_by(conn, q, by)
+    if not groups:
+        note("no matches")
+        return 0
+    used, keep = 0, 0
+    for g, _ in groups:
+        used += 10 + len(str(g or "?"))
+        if budget and used > budget:
+            break
+        keep += 1
+    width = len(f"{max(n for _, n in groups):,}")
+    for g, n in groups[:keep]:
+        print(f"{n:>{width},}  {g or '?'}")
+    total = sum(n for _, n in groups)
+    note(f"{total:,} messages in {len(groups):,} {by} groups"
+         + (f"; {len(groups) - keep} more groups not shown (--budget 0)"
+            if keep < len(groups) else ""))
+    return 0
 
 
 def list_matching_chats(conn, q, args) -> int:
@@ -578,8 +738,8 @@ def cmd_ctx(args) -> int:
     before = args.before if args.before is not None else args.n
     after = args.after if args.after is not None else args.n
     rows = search.around(conn, args.id, before, after)
-    renderer = render.Renderer(conn, render.Style(sys.stdout.isatty()),
-                               full=args.all)
+    # Reading a conversation: whole messages, like reading a chat.
+    renderer = render.Renderer(conn, render.Style(sys.stdout.isatty()), full=True)
     blocks, msgs = renderer.blocks(rows, {args.id})
     renderer.text(msgs, blocks)
     return 0
@@ -663,7 +823,7 @@ def cmd_transcribe(args) -> int:
         return transcribe_status(conn, cfg)
 
     renderer = render.Renderer(conn, render.Style(sys.stdout.isatty()), full=True)
-    jobs, ready = [], []
+    jobs = []
     for row in resolve_targets(conn, args.targets):
         msg = index.row_dict(row)
         if msg["kind"] not in wa.SPEECH_KINDS and not (
@@ -672,15 +832,24 @@ def cmd_transcribe(args) -> int:
                                     "not a voice note or video")
         path = _existing_path(row)
         if renderer.transcript(msg) and not args.force:
-            ready.append(msg)
+            renderer.text([msg], [renderer.lines(msg)])
             continue
-        jobs.append({"id": msg["id"], "path": path, "kind": msg["kind"],
-                     "duration": msg.get("duration"), "msg": msg,
-                     "prompt": transcribe.build_prompt(conn, msg, cfg)})
-    for msg in ready:
-        renderer.text([msg], [renderer.lines(msg)])
+        jobs.append(transcription_job(conn, msg, path, cfg))
     if not jobs:
         return 0
+    failed = run_transcription(conn, jobs, cfg, lambda m: renderer.text([m], [renderer.lines(m)]))
+    return 2 if failed else 0
+
+
+def transcription_job(conn, msg, path, cfg) -> dict:
+    return {"id": msg["id"], "path": path, "kind": msg["kind"],
+            "duration": msg.get("duration"), "msg": msg,
+            "prompt": transcribe.build_prompt(conn, msg, cfg)}
+
+
+def run_transcription(conn, jobs, cfg, done=None) -> int:
+    """Transcribe and store; `done(msg)` runs as each one is saved. Returns
+    how many failed (each said on stderr and logged)."""
     audio = sum(j["duration"] or 0 for j in jobs)
     note(f"transcribing {len(jobs)} voice note(s), {render.human_duration(audio)} "
          f"of audio, via {cfg.get('backend') or '?'}...")
@@ -694,10 +863,11 @@ def cmd_transcribe(args) -> int:
         index.save_transcript(conn, job["id"], result, cfg["backend"], result["took"])
         log.info("transcribed #%s: %ss audio in %.1fs via %s (%s)", job["id"],
                  job["duration"], result["took"], cfg["backend"], result.get("model"))
-        renderer.text([job["msg"]], [renderer.lines(job["msg"])])
+        if done:
+            done(job["msg"])
     note(f"done in {time.time() - start:.1f}s"
          + (f"; {failed} failed (details above and in {LOG_FILE})" if failed else ""))
-    return 2 if failed else 0
+    return failed
 
 
 def transcribe_status(conn, cfg) -> int:
@@ -710,8 +880,8 @@ def transcribe_status(conn, cfg) -> int:
         print(f"url:         {cfg.get('url')}")
         print(f"key:         {'set' if cfg.get('key') else 'none'}")
     if backend == "local":
-        ready = os.path.exists(transcribe.venv_python(index.DATA_DIR))
-        print(f"virtualenv:  {'ready' if ready else 'missing, rerun --setup local'}")
+        problem = transcribe.local_problem(index.DATA_DIR)
+        print(f"virtualenv:  {problem + ', rerun --setup local' if problem else 'ready'}")
     if backend:
         print(f"model:       {cfg.get('model')}   language: {cfg.get('language') or 'auto'}")
     print(f"transcripts: {n:,} ({render.human_duration(audio) or '0:00'} of audio) "
@@ -723,6 +893,8 @@ def transcribe_status(conn, cfg) -> int:
 def cmd_stats(args) -> int:
     conn = open_index(args)
     q = build_query(conn, args)
+    if args.by:
+        return print_groups(conn, q, args.by, budget_of(args))
     print(render.summary_text(search.summary(conn, q)))
     return 0
 
@@ -800,7 +972,6 @@ def cmd_pick(args) -> int:
     chosen = proc.stdout.strip()
     if chosen:
         args.id, args.n, args.before, args.after = int(chosen.split("\t")[0]), 15, None, None
-        args.all = True
         args.no_sync = True
         return cmd_ctx(args)
     return 0
@@ -843,12 +1014,27 @@ OUTPUT (text)
   (edited 15:49)                    edited (only edits from this account are known)
   👍2 ❤️ at the end                 reactions; names in: wagrep show ID
   in file: ...text...               the hit is inside the document's text
+  in file (N chars): text...        a document's text, when few are shown (agents)
+  /Users/.../Media/.../x.pdf        attachment path, when few are shown (agents):
+                                    Read it directly, no `wagrep path` needed
   Notes, truncation summaries and "no matches" go to stderr.
 
 BUDGET
   Inside Claude Code (CLAUDECODE/AI_AGENT set) output is capped at 10000 chars:
   the newest matches that fit are shown and stderr summarizes the rest by
   chat/sender/type/day with the exact -u to page back. --budget N / 0 overrides.
+  When everything fit, stderr ends with a totals line instead: count, first
+  and last time, and counts per chat, sender, type and day.
+
+ONE CALL INSTEAD OF SEVERAL (each extra tool call re-reads the conversation)
+  Few hits (<= 5) come whole with 2 messages around each: no ctx/show needed.
+  Several terms with no message holding all: stderr gives each term's count
+  and the messages with any of them are shown (-o).
+  Nothing in the -c chat: stderr counts the hits in other chats and shows
+  them when there are 10 or fewer.
+  Counting: --by day|week|month|weekday|hour|sender|chat|type, not wagrep sql.
+  Sums or fields from text (amounts, plates): pipe --json into python in the
+  same command. Several questions: chain wagrep commands in one shell call.
 
 CHATS
   -c/-x take part of a name (case, accents and punctuation ignored), so no
@@ -891,6 +1077,9 @@ LIMITS
 
 TRANSCRIPTION (explicit; takes ~1/4 of the audio length and may cost money)
   wagrep transcribe ID...       transcribe these voice notes/videos; cached
+  wagrep -T audio ... --transcribe   transcribe the voice notes among the hits
+                                (newest 10, 10 min of audio at most) and print
+                                them with their text, in one call
   Transcripts then show inline as "(transcript) ..." and are searchable.
   Transcribe only the notes you need (find them with -T audio, -k, ctx).
   wagrep transcribe             shows whether a backend is configured.
@@ -936,8 +1125,12 @@ def subparsers(common, filters):
                    help="messages before and after (default 8)")
     x.add_argument("-B", "--before", type=int)
     x.add_argument("-a", "--after", type=int)
-    x.add_argument("-A", "--all", action="store_true", help="full message text")
+    # ctx always prints whole messages; -A stays accepted because agents
+    # learned `ctx ID -A` and an unknown flag would cost them a retry.
+    x.add_argument("-A", "--all", action="store_true", help=argparse.SUPPRESS)
     p["stats"] = make("stats", "counts by chat/sender/type/day", (filters, common))
+    p["stats"].add_argument("--by", choices=sorted(search.GROUPS), metavar="FIELD",
+                            help="every group of one FIELD: " + ", ".join(sorted(search.GROUPS)))
     p["pick"] = make("pick", "interactive fuzzy finder over messages (fzf)",
                      (filters, common))
     s = p["sql"] = make("sql", "read-only SQL on the index (wagrep guide)")

@@ -94,6 +94,13 @@ Windows, Web) produces the same message dicts and leaves the rest untouched.
 - **Output budget.** Anything that can print many rows respects
   `budget_of(args)` and says on stderr what was left out and how to narrow.
   stdout carries results only; notes, hints and "no matches" go to stderr.
+- **Answer in the first call.** An agent's extra tool call re-reads its whole
+  conversation, so a search does the obvious next step itself: few hits come
+  with context (`FEW_HITS`), agents get paths and document text for few
+  attachments (`AUTO_PATHS`, `AUTO_EXCERPTS`), zero hits fall back to any term
+  or to other chats with counts, and a complete result ends with a totals
+  line. Before adding a hint that tells the agent to run something, check
+  whether wagrep could run it.
 - **Logging**, not `print`, for diagnostics: `logging.getLogger("wagrep.<module>")`.
   Every swallowed failure (an unreadable document, a failed clone) logs a
   warning. User-facing errors raise `wa.SourceError` / `search.QueryError`

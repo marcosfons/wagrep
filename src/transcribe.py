@@ -63,6 +63,17 @@ def venv_python(data_dir: str) -> str:
     return os.path.join(data_dir, "whisper-venv", "bin", "python")
 
 
+def local_problem(data_dir: str) -> str | None:
+    """Why the local virtualenv cannot run, or None when it can."""
+    python = venv_python(data_dir)
+    if os.path.exists(python):
+        return None
+    if os.path.islink(python):  # the interpreter it was made with is gone
+        return (f"the whisper virtualenv's Python ({os.path.realpath(python)}) was "
+                "removed, e.g. by a Homebrew upgrade")
+    return "local transcription is not set up"
+
+
 # --- prompt --------------------------------------------------------------
 
 def build_prompt(conn, msg: dict, cfg: dict) -> str:
@@ -157,10 +168,11 @@ def api_transcribe(cfg: dict, path: str, prompt: str, duration) -> dict:
 def local_transcribe(data_dir: str, cfg: dict, jobs: list):
     """Run jobs through the faster-whisper worker; yields (job, result|error).
     One process for the whole batch, so the model loads once."""
+    problem = local_problem(data_dir)
+    if problem:
+        api = " (or back to the API: wagrep transcribe --setup api)" if cfg.get("url") else ""
+        raise TranscribeError(f"{problem}; run: wagrep transcribe --setup local{api}")
     python = venv_python(data_dir)
-    if not os.path.exists(python):
-        raise TranscribeError("local transcription is not set up; run: "
-                              "wagrep transcribe --setup local")
     env = dict(os.environ, HF_HOME=os.path.join(data_dir, "models"),
                HF_HUB_DISABLE_TELEMETRY="1")
     proc = subprocess.Popen(
@@ -258,7 +270,9 @@ def run(data_dir: str, jobs: list, cfg: dict):
 # --- setup ---------------------------------------------------------------
 
 def setup_api(url: str, key: str | None, model: str | None, language: str | None):
+    """Check the endpoint and save it; without --key the saved key is kept."""
     url = url.rstrip("/")
+    key = key or load_config().get("key")
     request = urllib.request.Request(f"{url}/models", headers=(
         {"Authorization": f"Bearer {key}"} if key else {}))
     try:
@@ -287,7 +301,7 @@ def setup_local(data_dir: str, model: str | None, language: str | None):
     venv = os.path.dirname(os.path.dirname(venv_python(data_dir)))
     model = model or LOCAL_MODEL
     print(f"wagrep: creating {venv} with {python}", file=sys.stderr)
-    subprocess.run([python, "-m", "venv", venv], check=True)
+    subprocess.run([python, "-m", "venv", "--clear", venv], check=True)
     print("wagrep: installing faster-whisper (~200 MB)...", file=sys.stderr)
     subprocess.run([venv_python(data_dir), "-m", "pip", "install", "-q", "--upgrade",
                     "pip", "faster-whisper>=1.1,<2"], check=True)
@@ -298,8 +312,9 @@ def setup_local(data_dir: str, model: str | None, language: str | None):
     subprocess.run([venv_python(data_dir), "-c",
                     f"from faster_whisper import WhisperModel; WhisperModel({model!r}, "
                     "device='cpu', compute_type='int8')"], check=True, env=env)
-    save_config({"backend": "local", "model": model, "language": language or "auto",
-                 "url": None, "key": None})
+    # url and key stay, so going back to the API is `--setup api --url URL`
+    # without hunting for a key that may exist only in this file.
+    save_config({"backend": "local", "model": model, "language": language or "auto"})
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--worker"]:

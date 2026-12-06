@@ -105,5 +105,19 @@ class Config(unittest.TestCase):
                 os.environ.pop("WAGREP_WHISPER_MODEL", None)
 
 
+
+class LocalSetup(unittest.TestCase):
+    def test_missing_and_broken_virtualenv_are_told_apart(self):
+        with tempfile.TemporaryDirectory() as data:
+            self.assertIn("not set up", transcribe.local_problem(data))
+            python = transcribe.venv_python(data)
+            os.makedirs(os.path.dirname(python))
+            os.symlink(os.path.join(data, "gone", "python3.13"), python)
+            self.assertIn("was removed", transcribe.local_problem(data))
+            with self.assertRaises(transcribe.TranscribeError) as err:
+                next(transcribe.local_transcribe(data, {"url": "http://x"}, []))
+            self.assertIn("--setup api", str(err.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

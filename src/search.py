@@ -3,6 +3,7 @@ summaries and chat lookup. Everything here reads the index only."""
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import functools
 import json
@@ -298,6 +299,39 @@ def summary(conn, q: Query) -> dict:
     return {"total": total, "first": first, "last": last,
             "chats": grouped("c.name"), "senders": grouped("m.sender"),
             "kinds": grouped("m.kind"), "days": days}
+
+
+_LOCAL = "m.ts, 'unixepoch', 'localtime'"
+GROUPS = {  # --by FIELD -> (SQL expression, ordered by the key rather than by count)
+    "day": (f"date({_LOCAL})", True),
+    "week": (f"strftime('%Y-W%W', {_LOCAL})", True),
+    "month": (f"strftime('%Y-%m', {_LOCAL})", True),
+    "hour": (f"strftime('%H', {_LOCAL})", True),
+    "weekday": (f"strftime('%w', {_LOCAL})", True),
+    "sender": ("m.sender", False),
+    "chat": ("c.name", False),
+    "type": ("m.kind", False),
+}
+WEEKDAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+
+
+def count_by(conn, q: Query, by: str) -> list[tuple[str, int]]:
+    """Every group of `by` (a GROUPS key) with its match count."""
+    expr, chronological = GROUPS[by]
+    sql_where, params = where(q)
+    rows = conn.execute(
+        f"SELECT {expr} AS g, COUNT(*) AS n {from_clause(q)} "
+        f"LEFT JOIN chats c ON c.id = m.chat_id WHERE {sql_where} GROUP BY g "
+        f"ORDER BY {'g' if chronological else 'n DESC, g'}", params).fetchall()
+    if by == "weekday":
+        return [(WEEKDAYS[int(g)], n) for g, n in rows]
+    return [(g, n) for g, n in rows]
+
+
+def term_counts(conn, q: Query) -> list[tuple[str, int]]:
+    """How many messages each term matches on its own."""
+    return [(t, count(conn, dataclasses.replace(q, terms=[t], any_term=False)))
+            for t in q.terms]
 
 
 def around(conn, msg_id: int, before: int, after: int) -> list:
